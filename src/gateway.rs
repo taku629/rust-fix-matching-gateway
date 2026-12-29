@@ -63,7 +63,10 @@ impl FixOrderGateway {
                 msg.price_ticks,
                 now_ns,
             ),
-            MsgType::OrderCancelRequest => RiskDecision::Approved,
+            MsgType::OrderCancelRequest => match msg.orig_cl_ord_id {
+                Some(orig_id) => self.risk.cancel_order(orig_id),
+                None => return Err(FixError::MissingOrInvalidField),
+            },
             MsgType::ExecutionReport => return Err(FixError::UnsupportedMsgType),
         };
 

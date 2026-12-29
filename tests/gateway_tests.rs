@@ -1,5 +1,6 @@
 use rust_fix_matching_gateway::fix::{
-    encode_new_order_single, parse_fix_message, FixError, MsgType, Side, PRICE_SCALE,
+    encode_cancel_request, encode_new_order_single, parse_fix_message, FixError, MsgType, Side,
+    PRICE_SCALE,
 };
 use rust_fix_matching_gateway::gateway::FixOrderGateway;
 use rust_fix_matching_gateway::risk::{RiskConfig, RiskDecision, RiskEngine, RiskRejectReason};
@@ -248,4 +249,41 @@ fn test_stress_100k_balanced_orders() {
     }
     assert_eq!(gw.stats.orders_approved, 100_000);
     assert_eq!(gw.risk.net_position(aapl), 0);
+}
+
+#[test]
+fn test_cancel_releases_exposure_and_rejects_unknown() {
+    let mut gw = build_gateway();
+    let mut in_buf = [0u8; 256];
+    let mut out_buf = [0u8; 256];
+
+    let n = encode_new_order_single(
+        &mut in_buf,
+        b"ORD-CXL-1",
+        b"AAPL",
+        Side::Buy,
+        1_000,
+        200 * PRICE_SCALE,
+    )
+    .unwrap();
+    let (_, dec) = gw
+        .on_fix_frame(&in_buf[..n], &mut out_buf, 1_000_000_000)
+        .unwrap();
+    assert_eq!(dec, RiskDecision::Approved);
+    assert_eq!(gw.risk.net_position(0), 1_000);
+
+    // Cancel releases full +1,000 net position exposure
+    let n = encode_cancel_request(&mut in_buf, b"CXL-1", b"ORD-CXL-1", b"AAPL", Side::Buy).unwrap();
+    let (_, dec) = gw
+        .on_fix_frame(&in_buf[..n], &mut out_buf, 1_000_001_000)
+        .unwrap();
+    assert_eq!(dec, RiskDecision::Approved);
+    assert_eq!(gw.risk.net_position(0), 0);
+
+    // Second cancel of the same OrigClOrdID is rejected as UnknownOrder
+    let n = encode_cancel_request(&mut in_buf, b"CXL-2", b"ORD-CXL-1", b"AAPL", Side::Buy).unwrap();
+    let (_, dec) = gw
+        .on_fix_frame(&in_buf[..n], &mut out_buf, 1_000_002_000)
+        .unwrap();
+    assert_eq!(dec, RiskDecision::Rejected(RiskRejectReason::UnknownOrder));
 }

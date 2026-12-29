@@ -60,6 +60,8 @@ pub enum RiskRejectReason {
     RateLimitExceeded,
     /// Projected net position exceeds `max_net_position`.
     InventoryLimitExceeded,
+    /// Cancel target `OrigClOrdID` was not found or already canceled.
+    UnknownOrder,
 }
 
 impl RiskRejectReason {
@@ -76,6 +78,7 @@ impl RiskRejectReason {
             Self::FatFingerPriceCollar => 15,
             Self::RateLimitExceeded => 16,
             Self::InventoryLimitExceeded => 17,
+            Self::UnknownOrder => 18,
         }
     }
 }
@@ -109,6 +112,28 @@ impl SymbolState {
     }
 }
 
+/// Fixed-capacity active order entry for O(1) cancel exposure release.
+#[derive(Debug, Clone, Copy)]
+struct ActiveOrder {
+    cl_ord_hash: u64,
+    symbol_id: usize,
+    side: Side,
+    qty: u64,
+    active: bool,
+}
+
+impl ActiveOrder {
+    const fn empty() -> Self {
+        Self {
+            cl_ord_hash: 0,
+            symbol_id: 0,
+            side: Side::Buy,
+            qty: 0,
+            active: false,
+        }
+    }
+}
+
 /// O(1) pre-trade risk engine holding all state in pre-allocated inline/boxed arrays.
 pub struct RiskEngine {
     cfg: RiskConfig,
@@ -116,7 +141,8 @@ pub struct RiskEngine {
     num_symbols: usize,
     window_start_ns: u64,
     window_count: u64,
-    dedup_hashes: Box<[u64; DEDUP_TABLE_SIZE]>,
+    dedup_hashes: Box<[u64]>,
+    active_orders: Box<[ActiveOrder]>,
     dedup_enabled: bool,
 }
 
@@ -129,7 +155,8 @@ impl RiskEngine {
             num_symbols: 0,
             window_start_ns: 0,
             window_count: 0,
-            dedup_hashes: Box::new([0u64; DEDUP_TABLE_SIZE]),
+            dedup_hashes: vec![0u64; DEDUP_TABLE_SIZE].into_boxed_slice(),
+            active_orders: vec![ActiveOrder::empty(); DEDUP_TABLE_SIZE].into_boxed_slice(),
             dedup_enabled: true,
         }
     }
@@ -245,17 +272,44 @@ impl RiskEngine {
             return RiskDecision::Rejected(RiskRejectReason::InventoryLimitExceeded);
         }
 
-        // 6. Duplicate ClOrdID check (FNV-1a 64-bit hash into fixed table)
+        // 6. Duplicate ClOrdID check & active-order tracking (FNV-1a 64-bit hash into fixed table)
+        let h = fnv1a_64(cl_ord_id);
+        let slot = (h as usize) & DEDUP_MASK;
         if self.dedup_enabled {
-            let h = fnv1a_64(cl_ord_id);
-            let slot = (h as usize) & DEDUP_MASK;
             if self.dedup_hashes[slot] == h {
                 return RiskDecision::Rejected(RiskRejectReason::DuplicateClOrdId);
             }
             self.dedup_hashes[slot] = h;
+            self.active_orders[slot] = ActiveOrder {
+                cl_ord_hash: h,
+                symbol_id: sym_id,
+                side,
+                qty,
+                active: true,
+            };
         }
 
         self.symbols[sym_id].net_position = projected_pos;
+        RiskDecision::Approved
+    }
+
+    /// Cancels an active order by `OrigClOrdID` in O(1) and releases its net position exposure.
+    #[inline]
+    pub fn cancel_order(&mut self, orig_cl_ord_id: &[u8]) -> RiskDecision {
+        let h = fnv1a_64(orig_cl_ord_id);
+        let slot = (h as usize) & DEDUP_MASK;
+        let entry = &mut self.active_orders[slot];
+        if !entry.active || entry.cl_ord_hash != h {
+            return RiskDecision::Rejected(RiskRejectReason::UnknownOrder);
+        }
+        entry.active = false;
+        let signed_qty = match entry.side {
+            Side::Buy => entry.qty as i64,
+            Side::Sell => -(entry.qty as i64),
+        };
+        self.symbols[entry.symbol_id].net_position = self.symbols[entry.symbol_id]
+            .net_position
+            .saturating_sub(signed_qty);
         RiskDecision::Approved
     }
 }

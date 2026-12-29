@@ -18,10 +18,11 @@ Zero-copy **Rust FIX 4.4** parser/encoder and deterministic **\(O(1)\) pre-trade
    - **Max Single-Order Quantity** (`103=13`) & **Max Single-Order Notional** (`103=14`)
    - **Fat-Finger Price Collar** around per-symbol reference mid-price in bps (`103=15`)
    - **Net Inventory Limit** (`max_net_position`, `103=17`)
-   - **Duplicate `ClOrdID` Detection** via pre-allocated 65,536-slot FNV-1a table (`103=6`)
+   - **Duplicate `ClOrdID` Detection** & **Live `OrderCancelRequest (35=F)` Exposure Release** via pre-allocated 65,536-slot FNV-1a table (`103=6`, `103=18`)
 
-3. **End-to-End Order Gateway (`src/gateway.rs`)**
-   - Inbound FIX 4.4 `NewOrderSingle (35=D)` → Zero-Copy Parse → Pre-Trade Risk Check → Outbound FIX 4.4 `ExecutionReport (35=8)` (`39=0` New or `39=8` Rejected with `103=OrdRejReason`).
+3. **End-to-End Order Gateway (`src/gateway.rs`) & Zero-Allocation Proof (`tests/zero_alloc_proof.rs`)**
+   - Inbound FIX 4.4 `NewOrderSingle (35=D)` / `OrderCancelRequest (35=F)` → Zero-Copy Parse → Pre-Trade Risk Check → Outbound FIX 4.4 `ExecutionReport (35=8)` (`39=0` New or `39=8` Rejected with `103=OrdRejReason`).
+   - Verified with a custom `#[global_allocator]` counting allocator proving **strictly `0` heap allocations** across 4,000 end-to-end `35=D` + `35=F` hot-path frames.
 
 ## Verified Benchmark Results (300,000 Frames, `--release`)
 

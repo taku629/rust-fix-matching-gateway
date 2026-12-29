@@ -337,6 +337,29 @@ pub fn encode_new_order_single(
     finalize_fix_frame(out, &body[..b_idx])
 }
 
+/// Zero-allocation encoder for FIX 4.4 `OrderCancelRequest (35=F)`.
+pub fn encode_cancel_request(
+    out: &mut [u8],
+    cl_ord_id: &[u8],
+    orig_cl_ord_id: &[u8],
+    symbol: &[u8],
+    side: Side,
+) -> Result<usize, FixError> {
+    let mut body = [0u8; 256];
+    let mut b_idx = 0;
+    write_bytes(&mut body, &mut b_idx, b"35=F\x0111=")?;
+    write_bytes(&mut body, &mut b_idx, cl_ord_id)?;
+    write_bytes(&mut body, &mut b_idx, b"\x0141=")?;
+    write_bytes(&mut body, &mut b_idx, orig_cl_ord_id)?;
+    write_bytes(&mut body, &mut b_idx, b"\x0155=")?;
+    write_bytes(&mut body, &mut b_idx, symbol)?;
+    write_bytes(&mut body, &mut b_idx, b"\x0154=")?;
+    write_bytes(&mut body, &mut b_idx, &[side.as_fix_byte()])?;
+    write_bytes(&mut body, &mut b_idx, b"\x01")?;
+
+    finalize_fix_frame(out, &body[..b_idx])
+}
+
 /// Zero-allocation encoder for FIX 4.4 `ExecutionReport (35=8)`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_execution_report(
