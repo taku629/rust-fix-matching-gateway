@@ -112,14 +112,25 @@ impl SymbolState {
     }
 }
 
-/// Fixed-capacity active order entry for O(1) cancel exposure release.
+/// Maximum linear-probing distance in the pre-allocated active-order table.
+const MAX_PROBE_LEN: usize = 64;
+
+/// Slot occupancy state for open-addressed linear probing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Empty,
+    Active,
+    Canceled,
+}
+
+/// Fixed-capacity active order entry for collision-safe O(1) cancel exposure release.
 #[derive(Debug, Clone, Copy)]
 struct ActiveOrder {
     cl_ord_hash: u64,
     symbol_id: usize,
     side: Side,
     qty: u64,
-    active: bool,
+    state: SlotState,
 }
 
 impl ActiveOrder {
@@ -129,7 +140,7 @@ impl ActiveOrder {
             symbol_id: 0,
             side: Side::Buy,
             qty: 0,
-            active: false,
+            state: SlotState::Empty,
         }
     }
 }
@@ -141,7 +152,6 @@ pub struct RiskEngine {
     num_symbols: usize,
     window_start_ns: u64,
     window_count: u64,
-    dedup_hashes: Box<[u64]>,
     active_orders: Box<[ActiveOrder]>,
     dedup_enabled: bool,
 }
@@ -155,7 +165,6 @@ impl RiskEngine {
             num_symbols: 0,
             window_start_ns: 0,
             window_count: 0,
-            dedup_hashes: vec![0u64; DEDUP_TABLE_SIZE].into_boxed_slice(),
             active_orders: vec![ActiveOrder::empty(); DEDUP_TABLE_SIZE].into_boxed_slice(),
             dedup_enabled: true,
         }
@@ -272,20 +281,40 @@ impl RiskEngine {
             return RiskDecision::Rejected(RiskRejectReason::InventoryLimitExceeded);
         }
 
-        // 6. Duplicate ClOrdID check & active-order tracking (FNV-1a 64-bit hash into fixed table)
-        let h = fnv1a_64(cl_ord_id);
-        let slot = (h as usize) & DEDUP_MASK;
+        // 6. Duplicate ClOrdID check & collision-safe linear-probing active-order tracking
         if self.dedup_enabled {
-            if self.dedup_hashes[slot] == h {
-                return RiskDecision::Rejected(RiskRejectReason::DuplicateClOrdId);
+            let h = fnv1a_64(cl_ord_id);
+            let start = (h as usize) & DEDUP_MASK;
+            let mut insert_slot: Option<usize> = None;
+            for step in 0..MAX_PROBE_LEN {
+                let idx = (start + step) & DEDUP_MASK;
+                let entry = self.active_orders[idx];
+                match entry.state {
+                    SlotState::Empty => {
+                        if insert_slot.is_none() {
+                            insert_slot = Some(idx);
+                        }
+                        break;
+                    }
+                    SlotState::Active | SlotState::Canceled => {
+                        if entry.cl_ord_hash == h {
+                            return RiskDecision::Rejected(RiskRejectReason::DuplicateClOrdId);
+                        }
+                        if entry.state == SlotState::Canceled && insert_slot.is_none() {
+                            insert_slot = Some(idx);
+                        }
+                    }
+                }
             }
-            self.dedup_hashes[slot] = h;
+            let Some(slot) = insert_slot else {
+                return RiskDecision::Rejected(RiskRejectReason::RateLimitExceeded);
+            };
             self.active_orders[slot] = ActiveOrder {
                 cl_ord_hash: h,
                 symbol_id: sym_id,
                 side,
                 qty,
-                active: true,
+                state: SlotState::Active,
             };
         }
 
@@ -293,24 +322,34 @@ impl RiskEngine {
         RiskDecision::Approved
     }
 
-    /// Cancels an active order by `OrigClOrdID` in O(1) and releases its net position exposure.
+    /// Cancels an active order by `OrigClOrdID` via linear probing and releases net exposure.
     #[inline]
     pub fn cancel_order(&mut self, orig_cl_ord_id: &[u8]) -> RiskDecision {
         let h = fnv1a_64(orig_cl_ord_id);
-        let slot = (h as usize) & DEDUP_MASK;
-        let entry = &mut self.active_orders[slot];
-        if !entry.active || entry.cl_ord_hash != h {
-            return RiskDecision::Rejected(RiskRejectReason::UnknownOrder);
+        let start = (h as usize) & DEDUP_MASK;
+        for step in 0..MAX_PROBE_LEN {
+            let idx = (start + step) & DEDUP_MASK;
+            let entry = &mut self.active_orders[idx];
+            match entry.state {
+                SlotState::Empty => return RiskDecision::Rejected(RiskRejectReason::UnknownOrder),
+                SlotState::Active if entry.cl_ord_hash == h => {
+                    entry.state = SlotState::Canceled;
+                    let signed_qty = match entry.side {
+                        Side::Buy => entry.qty as i64,
+                        Side::Sell => -(entry.qty as i64),
+                    };
+                    self.symbols[entry.symbol_id].net_position = self.symbols[entry.symbol_id]
+                        .net_position
+                        .saturating_sub(signed_qty);
+                    return RiskDecision::Approved;
+                }
+                SlotState::Canceled if entry.cl_ord_hash == h => {
+                    return RiskDecision::Rejected(RiskRejectReason::UnknownOrder);
+                }
+                _ => continue,
+            }
         }
-        entry.active = false;
-        let signed_qty = match entry.side {
-            Side::Buy => entry.qty as i64,
-            Side::Sell => -(entry.qty as i64),
-        };
-        self.symbols[entry.symbol_id].net_position = self.symbols[entry.symbol_id]
-            .net_position
-            .saturating_sub(signed_qty);
-        RiskDecision::Approved
+        RiskDecision::Rejected(RiskRejectReason::UnknownOrder)
     }
 }
 

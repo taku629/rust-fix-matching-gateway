@@ -90,3 +90,46 @@ fn prove_zero_heap_allocations_on_fix_hot_path() {
     );
     assert_eq!(gw.risk.net_position(aapl), 0);
 }
+
+#[test]
+fn linear_probing_handles_hash_bucket_collisions_without_overwriting() {
+    // Find two distinct ClOrdIDs colliding onto the same 16-bit table bucket (FNV-1a mod 65536).
+    let fnv = |b: &[u8]| -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for &x in b {
+            h ^= x as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    };
+    let id_a = b"COL_A".to_vec();
+    let bucket_a = (fnv(&id_a) as usize) & 65_535;
+    let mut id_b = Vec::new();
+    for i in 0..500_000u64 {
+        let cand = format!("COL_{i}").into_bytes();
+        if ((fnv(&cand) as usize) & 65_535) == bucket_a && cand != id_a {
+            id_b = cand;
+            break;
+        }
+    }
+    assert!(!id_b.is_empty());
+
+    let mut risk = RiskEngine::new(RiskConfig::default());
+    let aapl = risk.register_symbol(b"AAPL", 200 * PRICE_SCALE).unwrap();
+
+    assert_eq!(
+        risk.check_new_order(&id_a, b"AAPL", Side::Buy, 100, 200 * PRICE_SCALE, 1000),
+        RiskDecision::Approved
+    );
+    assert_eq!(
+        risk.check_new_order(&id_b, b"AAPL", Side::Buy, 250, 200 * PRICE_SCALE, 2000),
+        RiskDecision::Approved
+    );
+    assert_eq!(risk.net_position(aapl), 350);
+
+    // Cancel both in reverse order; neither entry may have overwritten the other.
+    assert_eq!(risk.cancel_order(&id_b), RiskDecision::Approved);
+    assert_eq!(risk.net_position(aapl), 100);
+    assert_eq!(risk.cancel_order(&id_a), RiskDecision::Approved);
+    assert_eq!(risk.net_position(aapl), 0);
+}
