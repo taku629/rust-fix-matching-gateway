@@ -1,0 +1,11 @@
+[package]
+name = "rust-fix-matching-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-copy Rust FIX 4.4 parser/encoder and deterministic O(1) pre-trade risk gateway with nanosecond latency benchmarks"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
